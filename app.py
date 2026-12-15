@@ -1,14 +1,15 @@
 import streamlit as st
 import os
-import base64
-from pypdf import PdfReader
-from openai import OpenAI
+from google import genai
+from google.genai import types
 
 st.set_page_config(
     page_title="Plain English",
     page_icon="📄",
     layout="centered"
 )
+
+MODEL = "gemini-3.5-flash-lite"
 
 st.title("📄 Plain English")
 st.subheader("Complex documents. Simple answers.")
@@ -18,22 +19,31 @@ st.write(
     "and insurance policies with the help of AI."
 )
 
-# API connection
-api_key = st.secrets.get("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
+# Gemini API connection
+api_key = st.secrets.get(
+    "GEMINI_API_KEY",
+    os.getenv("GEMINI_API_KEY")
+)
 
 if not api_key:
-    st.error("OpenAI API key is missing. Please configure it.")
+    st.error(
+        "Gemini API key is missing. "
+        "Please configure GEMINI_API_KEY in Streamlit Secrets."
+    )
     st.stop()
 
-client = OpenAI(api_key=api_key)
+client = genai.Client(api_key=api_key)
 
 st.divider()
-
 st.header("Upload your document")
 
 document_type = st.selectbox(
     "Select document type",
-    ["Medical Report", "Rental Agreement", "Insurance Policy"]
+    [
+        "Medical Report",
+        "Rental Agreement",
+        "Insurance Policy"
+    ]
 )
 
 language = st.selectbox(
@@ -46,14 +56,22 @@ uploaded_file = st.file_uploader(
     type=["pdf", "png", "jpg", "jpeg"]
 )
 
-def extract_pdf(file):
-    reader = PdfReader(file)
-    text = ""
+def analyze_document(file_bytes, mime_type, prompt):
+    file_part = types.Part.from_bytes(
+        data=file_bytes,
+        mime_type=mime_type
+    )
 
-    for page in reader.pages:
-        text += (page.extract_text() or "") + "\n"
+    response = client.models.generate_content(
+        model=MODEL,
+        contents=[prompt, file_part]
+    )
 
-    return text
+    if not response.text:
+        raise ValueError("AI returned an empty response.")
+
+    return response.text
+
 
 if uploaded_file:
     st.success("Document uploaded successfully!")
@@ -64,93 +82,55 @@ if uploaded_file:
         with st.spinner("AI is reading your document..."):
 
             try:
-                if uploaded_file.type == "application/pdf":
-                    document_text = extract_pdf(uploaded_file)
-
-                    if not document_text.strip():
-                        st.error(
-                            "No readable text found. "
-                            "This may be a scanned PDF."
-                        )
-                        st.stop()
-
-                    document_text = document_text[:60000]
-
-                    content = [{
-                        "type": "input_text",
-                        "text": document_text
-                    }]
-
-                else:
-                    image_data = base64.b64encode(
-                        uploaded_file.getvalue()
-                    ).decode("utf-8")
-
-                    mime = uploaded_file.type
-
-                    content = [
-                        {
-                            "type": "input_text",
-                            "text": "Please read and explain this document."
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": f"data:{mime};base64,{image_data}"
-                        }
-                    ]
+                file_bytes = uploaded_file.getvalue()
+                mime_type = uploaded_file.type
 
                 prompt = f"""
-                You are Plain English, a document explanation assistant.
+You are Plain English, an expert document explanation assistant.
 
-                Document type: {document_type}
-                Language: {language}
+Document type: {document_type}
+Language: {language}
 
-                Explain the uploaded document in detail.
+Read the uploaded document carefully.
 
-                Follow this structure:
+Explain it using this structure:
 
-                1. What is this document about?
-                2. Simple explanation of each important section.
-                3. Important information and key points.
-                4. Difficult words explained simply.
-                5. Important dates, amounts and conditions.
-                6. Risks, warnings or things to pay attention to.
-                7. What should the reader do next?
+1. What is this document about?
+2. Simple explanation of each important section.
+3. Important information and key points.
+4. Difficult words explained simply.
+5. Important dates, amounts and conditions.
+6. Risks, warnings or things to pay attention to.
+7. What should the reader do next?
 
-                Use clear, simple language.
-                Do not invent information.
-                If something is unclear or missing, say so.
-                For medical reports, explain findings without
-                giving a diagnosis.
-                For legal documents, explain without claiming
-                to provide professional legal advice.
-                """
+Use clear, simple language.
+Do not invent information.
+If something is unclear or missing, say so.
 
-                response = client.responses.create(
-                    model="gpt-4.1-mini",
-                    input=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "input_text",
-                                    "text": prompt
-                                },
-                                *content
-                            ]
-                        }
-                    ]
+For medical reports, explain findings without
+giving a diagnosis.
+
+For legal documents, explain without claiming
+to provide professional legal advice.
+
+Answer in the selected language.
+"""
+
+                explanation = analyze_document(
+                    file_bytes,
+                    mime_type,
+                    prompt
                 )
 
-                explanation = response.output_text
-
                 st.session_state.explanation = explanation
-                st.session_state.document_content = content
+                st.session_state.file_bytes = file_bytes
+                st.session_state.mime_type = mime_type
                 st.session_state.document_type = document_type
                 st.session_state.language = language
 
             except Exception as e:
                 st.error(f"Analysis failed: {str(e)}")
+
 
 if "explanation" in st.session_state:
 
@@ -172,40 +152,34 @@ if "explanation" in st.session_state:
 
             try:
                 question_prompt = f"""
-                Answer the user's question using only the
-                uploaded document.
+Answer the user's question using only
+the uploaded document.
 
-                Document type: {st.session_state.document_type}
-                Language: {st.session_state.language}
+Document type: {st.session_state.document_type}
+Language: {st.session_state.language}
 
-                Question: {question}
+Question: {question}
 
-                Explain clearly and simply.
-                If the answer is not in the document,
-                say that it is not specified.
-                """
+Explain clearly and simply.
 
-                answer = client.responses.create(
-                    model="gpt-4.1-mini",
-                    input=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "input_text",
-                                    "text": question_prompt
-                                },
-                                *st.session_state.document_content
-                            ]
-                        }
-                    ]
+If the answer is not in the document,
+say that it is not specified.
+
+Do not invent information.
+"""
+
+                answer = analyze_document(
+                    st.session_state.file_bytes,
+                    st.session_state.mime_type,
+                    question_prompt
                 )
 
                 st.markdown("### AI Answer")
-                st.write(answer.output_text)
+                st.write(answer)
 
             except Exception as e:
                 st.error(f"Question failed: {str(e)}")
+
 
 st.divider()
 
@@ -216,4 +190,4 @@ st.caption(
 st.warning(
     "This tool provides explanations, not medical "
     "diagnoses or professional legal advice."
-                )
+)
